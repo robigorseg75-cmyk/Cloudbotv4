@@ -1,30 +1,53 @@
 #!/usr/bin/env python3
 """
-Bybit USDT-perpetual bot v4  (LONG + SHORT, 8x isolated by default)
+Bybit USDT-perpetual bot v5  (LONG + SHORT, 8x isolated by default)  + live web dashboard
 
-Two strategies, picked automatically by market regime:
+Open the service URL on Render to watch the bot: equity, open positions, signals, trades, logs.
+(Add ?key=YOUR_DASH_TOKEN to the address if you set DASH_TOKEN.)
+
+Strategies (picked by market regime):
   trend   : 15m trend (EMA20/50 + ADX>18) + 5m trigger (EMA9/21 cross or RSI-50 pullback)
-  revert  : sideways market (15m ADX<20, flat EMAs) -> fade a Bollinger-band extreme after a bounce candle
-Each strategy has its own self-learning model (logistic regression):
-  - bootstrapped from ~14 days of history, 3-fold walk-forward self-test on unseen data
-  - updated after every closed trade, fully retrained every 24h
-Trade management:
-  - volatility-based stop, take profit, partial profit (50%) at half the target, stop moves to break-even,
-    trailing stop, time stop
-Risk:
-  - risk-based sizing, max positions, max same-direction positions (crypto moves together),
-    cooldown after a loss, pause after 3 losses in a row, daily loss halt, max-drawdown kill switch
-  - in live mode a strategy only trades if its own self-test shows a positive edge
+  revert  : sideways market -> fade a Bollinger-band extreme after a bounce candle
+Filters : volume, volatility, BTC-leader filter (no alt trade against BTC's 15m trend), funding-rate filter
+Learning: one logistic model per strategy, 3-fold walk-forward self-test, learns from every trade, daily retrain
+Trades  : volatility stop, take profit, 50% partial at half target + break-even stop, trailing stop, time stop
+Risk    : risk-based sizing, max positions, max same direction, loss cooldown, pause after 3 losses,
+          daily loss halt, max-drawdown kill switch, live mode only trades strategies with a proven edge
 MODE=paper (default) = fake money, real prices.  MODE=live = real orders.
-Settings are environment variables (see README.md). Never put API keys in this file.
 """
-import os, sys, json, time, logging, threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import os, sys, json, time, html, hmac, logging, threading, collections, importlib, subprocess
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
+
+# --- install missing libraries by itself (fixes "No module named numpy" on Render)
+for _mod, _pkg in (("numpy", "numpy"), ("pandas", "pandas"), ("ccxt", "ccxt")):
+    try:
+        importlib.import_module(_mod)
+    except ImportError:
+        print("installing", _pkg, flush=True)
+        try:
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", _pkg])
+        except Exception as _e:
+            print("could not install", _pkg, _e, flush=True)
 import numpy as np
 import pandas as pd
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
 log = logging.getLogger("bot")
+
+
+class Ring(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.buf = collections.deque(maxlen=80)
+
+    def emit(self, record):
+        self.buf.append(self.format(record))
+
+
+RING = Ring()
+RING.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S"))
+logging.getLogger().addHandler(RING)
 
 
 def env(k, d):
@@ -36,12 +59,13 @@ LIVE = MODE == "live"
 TESTNET = env("TESTNET", "false").lower() == "true"
 SYMBOLS = [s.strip() for s in env(
     "SYMBOLS", "BTC/USDT:USDT,ETH/USDT:USDT,SOL/USDT:USDT,XRP/USDT:USDT,DOGE/USDT:USDT").split(",") if s.strip()]
+SYMBOLS.sort(key=lambda s: 0 if s.startswith("BTC/") else 1)        # BTC first: it leads the other coins
 LEV = int(env("LEVERAGE", "8"))
 SL_MAX = float(env("SL_PCT", "0.015"))
 TP_PCT = float(env("TP_PCT", "0.02"))
 RR = TP_PCT / SL_MAX
 RR_REV = float(env("RR_REVERT", "1.0"))
-PARTIAL_AT = float(env("PARTIAL_AT", "0.5"))       # take half off at 50% of the TP distance
+PARTIAL_AT = float(env("PARTIAL_AT", "0.5"))
 TRAIL_START = float(env("TRAIL_START", "0.010"))
 TRAIL_GAP = float(env("TRAIL_GAP", "0.006"))
 TIME_STOP_H = float(env("TIME_STOP_HOURS", "4"))
@@ -56,12 +80,15 @@ START_EQUITY = float(env("START_EQUITY", "50"))
 FEE = float(env("FEE", "0.00055"))
 SLIP = float(env("SLIPPAGE", "0.0002"))
 COST = 2 * (FEE + SLIP)
-BE = 0.0012                                        # break-even stop offset (covers fees)
+BE = 0.0012
+BTC_FILTER = env("BTC_FILTER", "true").lower() == "true"
+FUNDING_MAX = float(env("FUNDING_MAX", "0.0005"))
 HIST_DAYS = int(env("HIST_DAYS", "14"))
 RETRAIN_H = float(env("RETRAIN_HOURS", "24"))
 REQUIRE_EDGE = env("REQUIRE_EDGE", "true").lower() == "true"
 LOOP_SEC = int(env("LOOP_SECONDS", "20"))
 STATE_FILE = env("STATE_FILE", "state.json")
+DASH_TOKEN = env("DASH_TOKEN", "")
 STRATS = ["trend", "revert"]
 NFEAT = 10
 
@@ -148,7 +175,7 @@ def build(d5, d15):
     d["atrp"] = d.atr / d.close
     d["vr"] = d.volume / d.volume.rolling(20).mean()
     d["sma"], d["sd"] = d.close.rolling(20).mean(), d.close.rolling(20).std()
-    d["bbpos"] = (d.close - d.sma) / (2 * d.sd)            # +-1 = on the 2-sigma band
+    d["bbpos"] = (d.close - d.sma) / (2 * d.sd)
     d["ret3"] = d.close.pct_change(3) / d.atrp
     d["close_ts"] = d.ts + pd.Timedelta(minutes=5)
     h = d15.copy()
@@ -161,14 +188,12 @@ def build(d5, d15):
     d["trend"] = np.where((d.h_ef > d.h_es) & (d.h_adx > 18), 1,
                           np.where((d.h_ef < d.h_es) & (d.h_adx > 18), -1, 0))
     d["htf_gap"] = (d.h_ef - d.h_es) / d.h_atr
-    # --- trend strategy
     cross_up = (d.ef > d.es) & (d.ef.shift() <= d.es.shift())
     cross_dn = (d.ef < d.es) & (d.ef.shift() >= d.es.shift())
     pull_up = (d.rsi > 50) & (d.rsi.shift() <= 50) & (d.ef > d.es)
     pull_dn = (d.rsi < 50) & (d.rsi.shift() >= 50) & (d.ef < d.es)
     sig_t = np.where((cross_up | pull_up) & (d.trend == 1), 1,
                      np.where((cross_dn | pull_dn) & (d.trend == -1), -1, 0))
-    # --- mean-reversion strategy (only in a sideways regime)
     rng = (d.h_adx < 20) & (d.htf_gap.abs() < 1.0)
     lo = (d.bbpos.shift() <= -1.0) & (d.close > d.close.shift()) & (d.rsi < 40)
     hi = (d.bbpos.shift() >= 1.0) & (d.close < d.close.shift()) & (d.rsi > 60)
@@ -214,7 +239,7 @@ def simulate(H, L, C, i, side, sl, tp, horizon=48):
         else:
             hit_sl, hit_h, hit_tp = H[j] >= lvl, L[j] <= e * (1 - half), L[j] <= e * (1 - tp)
         if stage == 0:
-            if hit_sl:                       # same-candle double hit counts as a loss (pessimistic)
+            if hit_sl:
                 return -sl - COST, 0
             if hit_tp:
                 return tp - COST, 1
@@ -267,13 +292,17 @@ class Model:
 
 # ----------------------------------------------------------------- bot
 class Bot:
-    def __init__(self, ex):
+    def __init__(self, ex=None):
         self.ex = ex
         self.models = {s: Model() for s in STRATS}
         self.st = dict(wallet=START_EQUITY, pos={}, journal=[], peak=START_EQUITY, day="", day_start=START_EQUITY,
                        bucket={}, cool={}, kill=False, n=0, wins=0, pnl=0.0, streak=0, pause_until=0.0,
-                       last_train=0.0, last_report=0.0, by={s: [0, 0.0] for s in STRATS})
+                       last_train=0.0, last_report=0.0, by={s: [0, 0.0] for s in STRATS},
+                       trades=[], eqhist=[], eq_t=0.0)
         self.halted = ""
+        self.phase = "starting"
+        self.prices, self.market, self.fund = {}, {}, {}
+        self.eq, self.last_tick, self.btc_trend = START_EQUITY, 0.0, 0
         self.load()
 
     # ---- persistence
@@ -301,6 +330,10 @@ class Bot:
     @property
     def pos(self):
         return self.st["pos"]
+
+    def note(self, sym, msg):
+        self.market.setdefault(sym, {})["note"] = msg
+        log.info("%s: %s", sym, msg)
 
     # ---- learning
     def retrain(self):
@@ -336,7 +369,7 @@ class Bot:
             y = np.array([r[3] for r in rows])
             chunks = np.array_split(np.arange(n), 4)
             ps, rs, ys = [], [], []
-            for k in (1, 2, 3):                                  # walk-forward: always test on the unseen future
+            for k in (1, 2, 3):
                 tr, te = np.concatenate(chunks[:k]), chunks[k]
                 tm = Model()
                 tm.fit(X[tr], y[tr])
@@ -380,6 +413,17 @@ class Bot:
         m = self.ex.market(sym)
         return (m.get("limits", {}).get("amount", {}) or {}).get("min") or 0
 
+    def funding(self, sym):
+        c = self.fund.get(sym)
+        if c and time.time() - c[0] < 600:
+            return c[1]
+        try:
+            r = float(self.ex.fetch_funding_rate(sym).get("fundingRate") or 0)
+        except Exception:
+            r = 0.0
+        self.fund[sym] = (time.time(), r)
+        return r
+
     # ---- orders
     def open_pos(self, sym, side, qty, px, sl_pct, tp_pct, x, strat):
         fill = px * (1 + side * SLIP)
@@ -401,6 +445,7 @@ class Bot:
         msg = "OPEN %s %s [%s] qty=%s @%.6g sl=%.6g tp=%.6g" % (
             "LONG" if side == 1 else "SHORT", sym, strat, qty, fill, sl, tp)
         log.info(msg)
+        self.market.setdefault(sym, {})["note"] = "position opened"
         notify(("LIVE " if LIVE else "PAPER ") + msg)
 
     def set_sl(self, sym, sl):
@@ -464,6 +509,8 @@ class Bot:
         st["by"].setdefault(strat, [0, 0.0])
         st["by"][strat][0] += 1
         st["by"][strat][1] += pnl
+        st["trades"] = (st["trades"] + [dict(t=int(time.time()), sym=sym, side=p["side"], strat=strat,
+                                             pnl=round(pnl, 4), why=reason)])[-200:]
         if p.get("x"):
             self.models[strat].update(p["x"], win)
             st["journal"] = (st["journal"] + [dict(x=p["x"], y=win, s=strat)])[-600:]
@@ -488,7 +535,7 @@ class Bot:
         ps = self.ex.fetch_positions(SYMBOLS)
         now_open = {p["symbol"]: p for p in ps if float(p.get("contracts") or 0) > 0}
         for sym in list(self.pos):
-            if sym not in now_open:                      # closed by the exchange stop / take-profit
+            if sym not in now_open:
                 p = self.pos[sym]
                 fb = (prices.get(sym, p["entry"]) - p["entry"]) * p["qty"] * p["side"]
                 self.record(sym, self.live_pnl(sym, fb), "exchange SL/TP")
@@ -545,6 +592,10 @@ class Bot:
         if row[["atr", "h_atr", "rsi", "vr", "htf_gap", "bbpos", "ret3"]].isna().any():
             return
         sig = int(row.sig)
+        if sym.startswith("BTC/"):
+            self.btc_trend = int(row.trend)
+        self.market[sym] = dict(trend=int(row.trend), rsi=float(row.rsi), adx=float(row.h_adx), sig=sig,
+                                strat=STRATS[int(row.strat)], note="no signal" if sig == 0 else "signal", t=time.time())
         px = prices.get(sym) or float(row.close)
         if sym in self.pos and sig == -self.pos[sym]["side"]:
             self.close_pos(sym, px, "signal flip")
@@ -554,122 +605,9 @@ class Bot:
 
     def try_open(self, sym, side, strat, row, px):
         if self.halted or self.st["kill"] or self.st["pause_until"] > time.time():
+            self.note(sym, "signal ignored: trading paused/halted")
             return
         if len(self.pos) >= MAX_POS or self.st["cool"].get(sym, 0) > time.time():
+            self.note(sym, "signal ignored: max positions or cooldown")
             return
-        if sum(1 for p in self.pos.values() if p["side"] == side) >= MAX_SAME_DIR:
-            log.info("skip %s: already %d positions in that direction", sym, MAX_SAME_DIR)
-            return
-        m = self.models[strat]
-        if REQUIRE_EDGE and LIVE and not m.edge_ok:
-            log.info("skip %s [%s]: self-test shows no edge for this strategy", sym, strat)
-            return
-        x = features(row, side)
-        p = float(m.p(x))
-        if m.active and p < m.thr:
-            log.info("skip %s %s [%s]: model p=%.2f < %.2f", sym, "L" if side == 1 else "S", strat, p, m.thr)
-            return
-        sl, tp = stops_for(float(row.atrp), strat)
-        eq, avail = self.account({sym: px})
-        scale = float(np.clip(0.5 + p, 0.75, 1.25)) if m.active else 1.0
-        notional = min(eq * RISK * scale / sl, eq * LEV / MAX_POS, avail * LEV * 0.95)
-        qty = float(self.ex.amount_to_precision(sym, notional / px))
-        mn = self.min_amount(sym)
-        if qty <= 0 or qty < mn or qty * px < 5.5:
-            log.info("skip %s: size %.6g below exchange minimum %.6g (account too small for this coin)", sym, qty, mn)
-            return
-        self.open_pos(sym, side, qty, px, sl, tp, x, strat)
-
-    # ---- main loop
-    def tick(self):
-        t = self.ex.fetch_tickers(SYMBOLS)
-        prices = {s: float(v["last"]) for s, v in t.items() if v.get("last")}
-        self.manage(prices)
-        eq, _ = self.account(prices)
-        day = time.strftime("%Y-%m-%d", time.gmtime())
-        if day != self.st["day"]:
-            if self.st["day"]:
-                notify("Daily summary: equity %.2f | trades %d | total pnl %+.2f" % (eq, self.st["n"], self.st["pnl"]))
-            self.st["day"], self.st["day_start"] = day, eq
-        self.st["peak"] = max(self.st["peak"], eq)
-        self.halted = ""
-        if eq < self.st["day_start"] * (1 - DAILY_LOSS):
-            self.halted = "daily loss limit"
-        if eq < self.st["peak"] * (1 - MAX_DD) and not self.st["kill"]:
-            self.st["kill"] = True
-            msg = "MAX DRAWDOWN reached (equity %.2f, peak %.2f): no new trades. Open positions keep their stops." % (
-                eq, self.st["peak"])
-            log.error(msg)
-            notify(msg)
-        for sym in SYMBOLS:
-            try:
-                self.scan(sym, prices)
-            except Exception as e:
-                log.warning("scan %s failed: %s", sym, e)
-        if time.time() - self.st["last_train"] > RETRAIN_H * 3600:
-            self.retrain()
-        if time.time() - self.st["last_report"] > 3600:
-            self.st["last_report"] = time.time()
-            log.info("STATUS %s equity=%.2f open=%s trades=%d by_strategy=%s halted=%s", MODE.upper(), eq,
-                     {s: ("L" if p["side"] == 1 else "S") for s, p in self.pos.items()}, self.st["n"],
-                     {k: (v[0], round(v[1], 2)) for k, v in self.st["by"].items()},
-                     self.halted or ("KILL" if self.st["kill"] else "no"))
-        self.save()
-
-    def run(self, max_iters=None):
-        if time.time() - self.st["last_train"] > RETRAIN_H * 3600 or not any(m.w.any() for m in self.models.values()):
-            self.retrain()
-        it = 0
-        while True:
-            try:
-                self.tick()
-            except Exception:
-                log.exception("tick failed")
-            it += 1
-            if max_iters and it >= max_iters:
-                return
-            time.sleep(LOOP_SEC)
-
-
-# ----------------------------------------------------------------- startup
-def health_server():
-    port = int(env("PORT", "0"))
-    if not port:
-        return
-
-    class H(BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"ok")
-
-        def log_message(self, *a):
-            pass
-
-    threading.Thread(target=HTTPServer(("0.0.0.0", port), H).serve_forever, daemon=True).start()
-
-
-def make_exchange():
-    import ccxt
-    ex = ccxt.bybit({"apiKey": env("BYBIT_API_KEY", ""), "secret": env("BYBIT_API_SECRET", ""),
-                     "enableRateLimit": True, "options": {"defaultType": "swap"}})
-    if TESTNET:
-        ex.set_sandbox_mode(True)
-    ex.load_markets()
-    return ex
-
-
-def main():
-    if LIVE and not (env("BYBIT_API_KEY", "") and env("BYBIT_API_SECRET", "")):
-        sys.exit("MODE=live needs BYBIT_API_KEY and BYBIT_API_SECRET as environment variables")
-    if SL_MAX * LEV > 0.6:
-        sys.exit("SL_PCT x LEVERAGE is too close to liquidation; lower one of them")
-    health_server()
-    log.info("starting in %s mode%s | %s | leverage %dx", MODE.upper(), " (testnet)" if TESTNET else "",
-             ",".join(SYMBOLS), LEV)
-    notify("Bot started in %s mode" % MODE.upper())
-    Bot(make_exchange()).run()
-
-
-if __name__ == "__main__":
-    main()
+        if sum(1 for p in self.pos.values() if p["s
