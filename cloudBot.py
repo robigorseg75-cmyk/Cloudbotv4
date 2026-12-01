@@ -610,4 +610,300 @@ class Bot:
         if len(self.pos) >= MAX_POS or self.st["cool"].get(sym, 0) > time.time():
             self.note(sym, "signal ignored: max positions or cooldown")
             return
-        if sum(1 for p in self.pos.values() if p["s
+        if sum(1 for p in self.pos.values() if p["side"] == side) >= MAX_SAME_DIR:
+            self.note(sym, "skip: already %d positions in that direction" % MAX_SAME_DIR)
+            return
+        if BTC_FILTER and strat == "trend" and not sym.startswith("BTC/") and self.btc_trend == -side:
+            self.note(sym, "skip: BTC trend is against this %s" % ("long" if side == 1 else "short"))
+            return
+        f = self.funding(sym)
+        if (side == 1 and f > FUNDING_MAX) or (side == -1 and f < -FUNDING_MAX):
+            self.note(sym, "skip: funding rate %.4f%% works against this trade" % (f * 100))
+            return
+        m = self.models[strat]
+        if REQUIRE_EDGE and LIVE and not m.edge_ok:
+            self.note(sym, "skip: self-test shows no edge for %s" % strat)
+            return
+        x = features(row, side)
+        p = float(m.p(x))
+        if m.active and p < m.thr:
+            self.note(sym, "skip: model p=%.2f < %.2f" % (p, m.thr))
+            return
+        sl, tp = stops_for(float(row.atrp), strat)
+        eq, avail = self.account({sym: px})
+        scale = float(np.clip(0.5 + p, 0.75, 1.25)) if m.active else 1.0
+        notional = min(eq * RISK * scale / sl, eq * LEV / MAX_POS, avail * LEV * 0.95)
+        qty = float(self.ex.amount_to_precision(sym, notional / px))
+        mn = self.min_amount(sym)
+        if qty <= 0 or qty < mn or qty * px < 5.5:
+            self.note(sym, "skip: size %.6g below exchange minimum %.6g (account too small for this coin)" % (qty, mn))
+            return
+        self.open_pos(sym, side, qty, px, sl, tp, x, strat)
+
+    # ---- main loop
+    def tick(self):
+        t = self.ex.fetch_tickers(SYMBOLS)
+        prices = {s: float(v["last"]) for s, v in t.items() if v.get("last")}
+        self.prices = prices
+        self.manage(prices)
+        eq, _ = self.account(prices)
+        self.eq = eq
+        now = time.time()
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        if day != self.st["day"]:
+            if self.st["day"]:
+                notify("Daily summary: equity %.2f | trades %d | total pnl %+.2f" % (eq, self.st["n"], self.st["pnl"]))
+            self.st["day"], self.st["day_start"] = day, eq
+        self.st["peak"] = max(self.st["peak"], eq)
+        if now - self.st["eq_t"] >= 300:
+            self.st["eq_t"] = now
+            self.st["eqhist"] = (self.st["eqhist"] + [[int(now), round(eq, 3)]])[-600:]
+        self.halted = ""
+        if eq < self.st["day_start"] * (1 - DAILY_LOSS):
+            self.halted = "daily loss limit"
+        if eq < self.st["peak"] * (1 - MAX_DD) and not self.st["kill"]:
+            self.st["kill"] = True
+            msg = "MAX DRAWDOWN reached (equity %.2f, peak %.2f): no new trades. Open positions keep their stops." % (
+                eq, self.st["peak"])
+            log.error(msg)
+            notify(msg)
+        for sym in SYMBOLS:
+            try:
+                self.scan(sym, prices)
+            except Exception as e:
+                log.warning("scan %s failed: %s", sym, e)
+        if now - self.st["last_train"] > RETRAIN_H * 3600:
+            self.phase = "learning from history"
+            self.retrain()
+            self.phase = "running"
+        if now - self.st["last_report"] > 3600:
+            self.st["last_report"] = now
+            log.info("STATUS %s equity=%.2f open=%s trades=%d by_strategy=%s", MODE.upper(), eq,
+                     {s: ("L" if p["side"] == 1 else "S") for s, p in self.pos.items()}, self.st["n"],
+                     {k: (v[0], round(v[1], 2)) for k, v in self.st["by"].items()})
+        self.last_tick = now
+        self.save()
+
+    def run(self, max_iters=None):
+        while self.ex is None:
+            try:
+                self.phase = "connecting to Bybit"
+                self.ex = make_exchange()
+            except Exception as e:
+                self.phase = "cannot reach Bybit: %s" % str(e)[:100]
+                log.error("exchange connect failed: %s", e)
+                time.sleep(30)
+        try:
+            if time.time() - self.st["last_train"] > RETRAIN_H * 3600 or not any(m.w.any() for m in self.models.values()):
+                self.phase = "learning from history"
+                self.retrain()
+        except Exception:
+            log.exception("first training failed")
+        self.phase = "running"
+        it = 0
+        while True:
+            try:
+                self.tick()
+            except Exception:
+                log.exception("tick failed")
+            it += 1
+            if max_iters and it >= max_iters:
+                return
+            time.sleep(LOOP_SEC)
+
+    # ---- dashboard data
+    def status(self):
+        now = time.time()
+        prices = dict(self.prices)
+        pos = []
+        for sym, p in list(self.pos.items()):
+            px = prices.get(sym, p["entry"])
+            pos.append(dict(sym=sym, side=p["side"], strat=p.get("strat", ""), entry=p["entry"], px=px, sl=p["sl"],
+                            tp=p["tp"], qty=p["qty"], part=p.get("part", False),
+                            pct=(px - p["entry"]) / p["entry"] * p["side"] * 100,
+                            usd=(px - p["entry"]) * p["qty"] * p["side"] + p.get("realized", 0.0),
+                            age=int((now - p["t"]) / 60)))
+        if self.st["kill"]:
+            state = "KILL SWITCH (max drawdown)"
+        elif self.halted:
+            state = "HALTED: " + self.halted
+        elif self.st["pause_until"] > now:
+            state = "PAUSED after 3 losses"
+        else:
+            state = "RUNNING"
+        n = self.st["n"]
+        return dict(mode=MODE.upper(), lev=LEV, state=state, phase=self.phase, equity=self.eq,
+                    day_pnl=self.eq - self.st["day_start"], total_pnl=self.st["pnl"], trades=n,
+                    win=100 * self.st["wins"] / n if n else 0.0, peak=self.st["peak"],
+                    dd=(1 - self.eq / self.st["peak"]) * 100 if self.st["peak"] else 0.0,
+                    tick_age=int(now - self.last_tick) if self.last_tick else None, positions=pos,
+                    markets={s: dict(self.market.get(s, {}), px=prices.get(s)) for s in SYMBOLS},
+                    strategies={k: dict(n=v[0], pnl=v[1], active=self.models[k].active, thr=self.models[k].thr,
+                                        edge=self.models[k].edge_ok, live_n=self.models[k].n_live)
+                                for k, v in self.st["by"].items() if k in self.models},
+                    recent=list(self.st["trades"][-15:])[::-1], curve=list(self.st["eqhist"]),
+                    btc_trend=self.btc_trend, log=list(RING.buf)[-40:])
+
+
+# ----------------------------------------------------------------- dashboard page
+CSS = """
+:root{--bg:#f6f7f9;--card:#fff;--tx:#14171a;--mu:#6b7280;--bd:#e5e7eb;--g:#0f9d58;--r:#d93025;--ac:#2563eb}
+@media(prefers-color-scheme:dark){:root{--bg:#0e1116;--card:#171b22;--tx:#e6e8eb;--mu:#8b93a1;--bd:#262c36;--g:#34d17f;--r:#ff6b60;--ac:#6ea8ff}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.4 system-ui,sans-serif;padding:10px;max-width:760px;margin:auto}
+h1{font-size:18px;margin:6px 0}h2{font-size:14px;margin:0 0 8px;color:var(--mu);text-transform:uppercase;letter-spacing:.04em}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px;margin:10px 0;overflow-x:auto}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.k{font-size:12px;color:var(--mu)}.v{font-size:19px;font-weight:600}
+.g{color:var(--g)}.r{color:var(--r)}.mu{color:var(--mu)}.b{display:inline-block;padding:2px 8px;border-radius:99px;font-size:12px;font-weight:600;border:1px solid var(--bd)}
+table{border-collapse:collapse;width:100%;font-size:13px}td,th{padding:5px 6px;text-align:left;border-bottom:1px solid var(--bd);white-space:nowrap}
+th{color:var(--mu);font-weight:500}pre{margin:0;font-size:11px;white-space:pre-wrap;word-break:break-all;max-height:280px;overflow:auto}
+"""
+
+
+def _t(ts):
+    return time.strftime("%d %b %H:%M", time.gmtime(ts))
+
+
+def page(bot):
+    s, E = bot.status(), html.escape
+
+    def col(v):
+        return "g" if v > 0 else ("r" if v < 0 else "")
+
+    def side(v):
+        return '<span class="g">LONG</span>' if v == 1 else '<span class="r">SHORT</span>'
+
+    def fp(v):
+        return "-" if v is None else ("%.6g" % v)
+
+    o = ['<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+         '<meta http-equiv="refresh" content="15"><title>Bybit bot</title><style>%s</style></head><body>' % CSS]
+    stc = "g" if s["state"] == "RUNNING" else "r"
+    o.append('<h1>Bybit bot <span class="b">%s %dx</span> <span class="b %s">%s</span></h1>' % (
+        s["mode"], s["lev"], stc, E(s["state"])))
+    age = "waiting for first cycle" if s["tick_age"] is None else "updated %ds ago" % s["tick_age"]
+    o.append('<div class="mu" style="font-size:12px">%s | %s | refreshes every 15s | times in UTC</div>' % (E(s["phase"]), age))
+    o.append('<div class="card"><div class="grid">'
+             '<div><div class="k">Equity</div><div class="v">%.2f</div></div>'
+             '<div><div class="k">Today</div><div class="v %s">%+.2f</div></div>'
+             '<div><div class="k">Total P&amp;L</div><div class="v %s">%+.2f</div></div>'
+             '<div><div class="k">Trades</div><div class="v">%d</div></div>'
+             '<div><div class="k">Win rate</div><div class="v">%.0f%%</div></div>'
+             '<div><div class="k">Drawdown</div><div class="v %s">%.1f%%</div></div></div></div>' % (
+                 s["equity"], col(s["day_pnl"]), s["day_pnl"], col(s["total_pnl"]), s["total_pnl"], s["trades"],
+                 s["win"], "r" if s["dd"] > 10 else "", s["dd"]))
+    # equity curve
+    c = s["curve"]
+    if len(c) >= 2:
+        ys = [p[1] for p in c]
+        lo, hi = min(ys), max(ys)
+        span = (hi - lo) or 1.0
+        pts = " ".join("%.1f,%.1f" % (i * 300.0 / (len(c) - 1), 70 - (y - lo) / span * 60) for i, y in enumerate(ys))
+        o.append('<div class="card"><h2>Equity curve</h2><svg viewBox="0 0 300 80" width="100%%" height="90" '
+                 'preserveAspectRatio="none"><polyline fill="none" stroke="var(--ac)" stroke-width="1.6" points="%s"/></svg>'
+                 '<div class="k">low %.2f &nbsp; high %.2f</div></div>' % (pts, lo, hi))
+    # positions
+    o.append('<div class="card"><h2>Open positions (%d)</h2>' % len(s["positions"]))
+    if s["positions"]:
+        o.append("<table><tr><th>Coin</th><th>Side</th><th>P&amp;L</th><th>Price</th><th>Entry</th><th>Stop</th><th>Target</th><th>Info</th></tr>")
+        for p in s["positions"]:
+            o.append("<tr><td>%s</td><td>%s</td><td class='%s'>%+.2f (%+.2f%%)</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s %dm%s</td></tr>" % (
+                E(p["sym"].split("/")[0]), side(p["side"]), col(p["usd"]), p["usd"], p["pct"], fp(p["px"]), fp(p["entry"]),
+                fp(p["sl"]), fp(p["tp"]), E(p["strat"]), p["age"], " half-closed" if p["part"] else ""))
+        o.append("</table>")
+    else:
+        o.append('<div class="mu">No open positions. The bot waits for a clean signal.</div>')
+    o.append("</div>")
+    # markets
+    o.append('<div class="card"><h2>Markets (BTC trend: %s)</h2><table><tr><th>Coin</th><th>Price</th><th>15m trend</th><th>RSI</th><th>ADX</th><th>Last decision</th></tr>' % (
+        {1: "up", -1: "down", 0: "range"}[s["btc_trend"]]))
+    for sym, m in s["markets"].items():
+        tr = {1: '<span class="g">UP</span>', -1: '<span class="r">DOWN</span>', 0: "range"}.get(m.get("trend"), "-")
+        o.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td class='mu'>%s</td></tr>" % (
+            E(sym.split("/")[0]), fp(m.get("px")), tr, "-" if "rsi" not in m else "%.0f" % m["rsi"],
+            "-" if "adx" not in m else "%.0f" % m["adx"], E(m.get("note", "-"))))
+    o.append("</table></div>")
+    # strategies
+    o.append('<div class="card"><h2>Strategies and learning</h2><table><tr><th>Name</th><th>Trades</th><th>P&amp;L</th><th>Model</th><th>Edge test</th><th>Learned from</th></tr>')
+    for k, v in s["strategies"].items():
+        o.append("<tr><td>%s</td><td>%d</td><td class='%s'>%+.2f</td><td>%s</td><td>%s</td><td>%d live trades</td></tr>" % (
+            k, v["n"], col(v["pnl"]), v["pnl"], ("filter on (thr %.2f)" % v["thr"]) if v["active"] else "off",
+            '<span class="g">passed</span>' if v["edge"] else '<span class="r">no edge</span>', v["live_n"]))
+    o.append("</table></div>")
+    # recent trades
+    o.append('<div class="card"><h2>Last trades</h2>')
+    if s["recent"]:
+        o.append("<table><tr><th>Time</th><th>Coin</th><th>Side</th><th>P&amp;L</th><th>Why</th></tr>")
+        for t in s["recent"]:
+            o.append("<tr><td>%s</td><td>%s</td><td>%s</td><td class='%s'>%+.3f</td><td class='mu'>%s</td></tr>" % (
+                _t(t["t"]), E(t["sym"].split("/")[0]), side(t["side"]), col(t["pnl"]), t["pnl"], E(t["why"])))
+        o.append("</table>")
+    else:
+        o.append('<div class="mu">No closed trades yet.</div>')
+    o.append("</div>")
+    o.append('<div class="card"><h2>Live log</h2><pre>%s</pre></div></body></html>' % E(chr(10).join(s["log"][::-1])))
+    return "".join(o)
+
+
+class Handler(BaseHTTPRequestHandler):
+    bot = None
+
+    def _send(self, code, body, ctype="text/html; charset=utf-8"):
+        b = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        path, _, q = self.path.partition("?")
+        if path == "/health":
+            return self._send(200, "ok", "text/plain")
+        key = parse_qs(q).get("key", [""])[0]
+        if DASH_TOKEN and not hmac.compare_digest(key, DASH_TOKEN):
+            return self._send(401, "Locked. Add ?key=YOUR_DASH_TOKEN to the address.", "text/plain")
+        try:
+            if path == "/api/status":
+                return self._send(200, json.dumps(self.bot.status()), "application/json")
+            return self._send(200, page(self.bot))
+        except Exception as e:
+            return self._send(500, "dashboard error: %s" % e, "text/plain")
+
+    def log_message(self, *a):
+        pass
+
+
+# ----------------------------------------------------------------- startup
+def make_exchange():
+    import ccxt
+    ex = ccxt.bybit({"apiKey": env("BYBIT_API_KEY", ""), "secret": env("BYBIT_API_SECRET", ""),
+                     "enableRateLimit": True, "options": {"defaultType": "swap"}})
+    if TESTNET:
+        ex.set_sandbox_mode(True)
+    ex.load_markets()
+    return ex
+
+
+def main():
+    if LIVE and not (env("BYBIT_API_KEY", "") and env("BYBIT_API_SECRET", "")):
+        sys.exit("MODE=live needs BYBIT_API_KEY and BYBIT_API_SECRET as environment variables")
+    if SL_MAX * LEV > 0.6:
+        sys.exit("SL_PCT x LEVERAGE is too close to liquidation; lower one of them")
+    log.info("starting in %s mode%s | %s | leverage %dx", MODE.upper(), " (testnet)" if TESTNET else "",
+             ",".join(SYMBOLS), LEV)
+    notify("Bot started in %s mode" % MODE.upper())
+    bot = Bot()
+    threading.Thread(target=bot.run, daemon=True).start()
+    port = int(env("PORT", "0"))
+    if not port:                                   # Background Worker: no web page, just run
+        while True:
+            time.sleep(3600)
+    if not DASH_TOKEN:
+        log.warning("DASH_TOKEN is not set: anyone with the URL can see the dashboard")
+    Handler.bot = bot
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
